@@ -49,6 +49,8 @@ class DaemonEnv:
     spec: Path
     calls: Path
     root: Path
+    lifecycle: Path
+    """Where the fake source logs its `release` and `aclose` calls."""
 
     def world(self, world: World) -> None:
         write_world(self.spec, world)
@@ -63,6 +65,17 @@ class DaemonEnv:
         if not self.calls.exists():
             return []
         return [json.loads(line) for line in self.calls.read_text().splitlines()]
+
+    def lifecycle_calls(self) -> list[dict[str, Any]]:
+        if not self.lifecycle.exists():
+            return []
+        return [json.loads(line) for line in self.lifecycle.read_text().splitlines()]
+
+    def released(self) -> list[str]:
+        return [line["released"] for line in self.lifecycle_calls() if "released" in line]
+
+    def aclosed_by(self) -> list[int]:
+        return [line["pid"] for line in self.lifecycle_calls() if "aclosed" in line]
 
 
 def wait_for(condition: Callable[[], bool], timeout: float, what: str) -> None:
@@ -87,6 +100,7 @@ def daemon_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setenv("FAKEAPP_CLIENT_POLL_MS", "200")
     monkeypatch.setenv("FAKE_SOURCE_SPEC", str(spec))
     monkeypatch.setenv("FAKE_SOURCE_LOG", str(calls))
+    monkeypatch.setenv("FAKE_SOURCE_LIFECYCLE", str(root / "lifecycle.jsonl"))
     monkeypatch.setenv("FAKE_SOURCE_INTERVAL", "0.5")
     monkeypatch.setenv("PYTHONPATH", TESTS + os.pathsep + os.environ.get("PYTHONPATH", ""))
     if request.param == "tcp":
@@ -94,7 +108,7 @@ def daemon_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) 
     else:
         monkeypatch.delenv("FAKEAPP_TRANSPORT", raising=False)
     files = DaemonFiles.for_app(APP)
-    env = DaemonEnv(files, spec, calls, root)
+    env = DaemonEnv(files, spec, calls, root, root / "lifecycle.jsonl")
     try:
         yield env
     finally:
@@ -198,6 +212,9 @@ def test_leases_expire_and_the_daemon_shuts_down_when_idle(daemon_env: DaemonEnv
     wait_for(lambda: not daemon_running(daemon_env.files), 20, "idle shutdown")
     assert not daemon_env.files.socket.exists() and not daemon_env.files.endpoint.exists()
     assert "no subscriptions for 2 s, exiting" in daemon_env.files.log.read_text()
+    # The expired leases released the resource once, and the idle exit closed the source once.
+    assert daemon_env.released() == ["item a"]
+    assert len(daemon_env.aclosed_by()) == 1
 
 
 def test_params_reach_the_source_over_the_socket_and_never_show_in_the_status(daemon_env: DaemonEnv) -> None:
@@ -316,6 +333,7 @@ def test_a_newer_watcher_drains_an_older_daemon_and_an_older_one_does_not(daemon
     replaced = ensure_daemon(newer)
     assert replaced["pid"] != hello["pid"]
     assert "draining for a watcher with newer code (1.2.4 fakeapp" in daemon_env.files.log.read_text()
+    wait_for(lambda: daemon_env.aclosed_by() == [hello["pid"]], 10, "the drained daemon to close its source")
 
     rest, err = watch.communicate(timeout=30)
     assert watch.returncode == 0, err
@@ -361,6 +379,8 @@ def test_daemon_cli_status_and_stop(daemon_env: DaemonEnv) -> None:
     stop = subprocess.run([*cli, "stop"], capture_output=True, text=True, timeout=30)
     assert stop.stdout.strip() == "daemon: stopped"
     assert not daemon_running(daemon_env.files)
+    # The subscription was still there: a stop closes the source without releasing each resource.
+    assert len(daemon_env.aclosed_by()) == 1 and daemon_env.released() == []
     again = subprocess.run([*cli, "status"], capture_output=True, text=True, timeout=30)
     assert again.stdout.strip() == "daemon: not running"
 
@@ -431,6 +451,8 @@ def test_no_daemon_polls_in_process(daemon_env: DaemonEnv) -> None:
     assert [json.loads(line)["kind"] for line in out.splitlines()] == ["watch_started", "watch_ended"]
     assert "fakeapp watch: daemon: in-process (--no-daemon), private budget" in err
     assert not daemon_running(daemon_env.files)
+    assert daemon_env.released() == ["item a"]
+    assert daemon_env.aclosed_by() == [watch.pid]
 
 
 def test_a_silent_connection_holds_up_neither_a_stop_nor_a_drain(daemon_env: DaemonEnv) -> None:

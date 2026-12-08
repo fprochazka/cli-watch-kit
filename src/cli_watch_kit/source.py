@@ -305,6 +305,31 @@ class Source[S](ABC):
         with a message for the watcher when they cannot work. Default: any options are taken as they are."""
         return dict(options)
 
+    def release(self, target: Target, state: dict[str, Any]) -> None:
+        """The engine stopped polling `target`: its last subscriber and parent are gone (an unsubscribe, an expired
+        lease, a parent that dropped it as a child). `state` is the resource's `PollItem.state`, so this is the
+        place to stop what the source keeps in it, such as a process or a connection. Called once per resource.
+
+        It runs on the engine's event loop and must not block: schedule async cleanup as a task. A poll of the
+        target may still be in flight when it is released, and may put new objects into `state` afterwards; a source
+        that starts processes in :meth:`poll` should mark `state` as released here, check that mark after each
+        process it started (every `await` is a point where this can run), and stop the process at once when it is
+        set. A later subscription to the same target gets a new resource with a new `state`. The engine stopping does
+        not call this per resource, only :meth:`aclose`. Default: nothing."""
+        return
+
+    async def aclose(self) -> None:
+        """The engine stopped: the daemon exits (a stop, a drain, no subscriptions for its idle timeout) or the
+        watcher of `--no-daemon` ends. Stop everything the source still runs, for every resource, released or not.
+        :meth:`release` is not called per resource first, so a source that starts processes keeps its own registry of
+        them for this. It runs after the in-flight polls were cancelled.
+
+        Cleanup that :meth:`release` scheduled as a task can be lost at shutdown: the daemon's `asyncio.run` cancels
+        the tasks still pending, and with `--no-daemon` they never run. So a source keeps a released process, or its
+        cleanup task, in its registry until the cleanup has finished, and this awaits the cleanup tasks still pending
+        as well as stopping the live processes. Default: nothing."""
+        return
+
     def children(self, target: Target, snapshot: S, item: PollItem[S]) -> Mapping[Target, frozenset[str] | Wants]:
         """Other targets whose events this one relays, each with the kinds (and options) it wants from them, such as
         an MR that relays its head pipeline. `item` says what the subscribers of `target` want. A child is polled
