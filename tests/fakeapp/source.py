@@ -37,6 +37,7 @@ from fakeapp.catalog import CATALOG
 
 SPEC_ENV = "FAKE_SOURCE_SPEC"
 LOG_ENV = "FAKE_SOURCE_LOG"
+LIFECYCLE_ENV = "FAKE_SOURCE_LIFECYCLE"
 
 type Snapshot = dict[str, Any]
 
@@ -123,6 +124,7 @@ class FakeSource(Source[Snapshot]):
         baseline_wait: float | None = 0.0,
         default_interval: float = 10.0,
         log_path: Path | None = None,
+        lifecycle_path: Path | None = None,
     ) -> None:
         self.world = world or World()
         self.batching = batching
@@ -133,6 +135,10 @@ class FakeSource(Source[Snapshot]):
         self.default_interval = default_interval
         self.calls: list[Call] = []
         self.log_path = log_path
+        self.lifecycle_path = lifecycle_path
+        """Where `release` and `aclose` are logged, one JSON line each, for a daemon in another process."""
+        self.released: list[tuple[str, dict[str, Any]]] = []
+        self.closed = 0
         self.ops: Mapping[str, OpHandler] = {"echo": _echo}
 
     async def account(self, target: Target, params: Params) -> str:
@@ -216,6 +222,19 @@ class FakeSource(Source[Snapshot]):
     def status(self) -> dict[str, Any]:
         return {"calls": len(self.calls)}
 
+    def release(self, target: Target, state: dict[str, Any]) -> None:
+        self.released.append((target.key, state))
+        self._lifecycle({"released": target.key})
+
+    async def aclose(self) -> None:
+        self.closed += 1
+        self._lifecycle({"aclosed": True})
+
+    def _lifecycle(self, line: dict[str, Any]) -> None:
+        if self.lifecycle_path is not None:
+            with open(self.lifecycle_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({**line, "pid": os.getpid()}) + "\n")
+
     def summary(self, target: Target, snapshot: Snapshot | None) -> dict[str, Any]:
         return dict(snapshot or {})
 
@@ -245,9 +264,11 @@ def source_from_env() -> FakeSource:
         raise RuntimeError("the fake source cannot start")
     spec = os.environ[SPEC_ENV]
     log = os.environ.get(LOG_ENV)
+    lifecycle = os.environ.get(LIFECYCLE_ENV)
     return FakeSource(
         FileWorld(path=Path(spec)),
         batching=os.environ.get("FAKE_SOURCE_BATCHING") == "1",
         default_interval=float(os.environ.get("FAKE_SOURCE_INTERVAL", "10")),
         log_path=Path(log) if log else None,
+        lifecycle_path=Path(lifecycle) if lifecycle else None,
     )

@@ -438,6 +438,10 @@ class Engine:
         del self.resources[res.rid]
         self.scheduler.forget(res.rid)
         log.info("stop polling %s", res.rid)
+        try:
+            self.source.release(res.target, res.state)
+        except Exception:
+            log.exception("releasing %s in the source failed", res.rid)
         for child_rid in list(res.children):
             self._unlink_child(res, child_rid)
 
@@ -901,3 +905,7 @@ class Engine:
                 task.cancel()
             if self._tasks:
                 await asyncio.gather(*self._tasks, return_exceptions=True)
+            try:
+                await self.source.aclose()
+            except Exception:
+                log.exception("closing the source failed")
