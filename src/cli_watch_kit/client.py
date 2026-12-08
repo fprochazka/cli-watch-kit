@@ -326,7 +326,17 @@ def default_backend(app: WatchApp, no_daemon: bool) -> Backend:
 
 
 class Writer(Protocol):
-    """An app's writer of the resource dir: the state file from each snapshot, artifacts attached to events."""
+    """An app's writer of the resource dir: the state file from each snapshot, artifacts attached to events.
+
+    The watcher calls both on its main thread, inside its poll loop, so neither may block. A writer may also have a
+    `close()` method, which is not part of this protocol so that writers without one keep working. `Watcher.run()`
+    calls it exactly once when the watch ends, whatever ended it (`watch_ended` from the daemon, `until`, the timeout,
+    `idle_after`, a signal, a gone session, a backend error or an exception), after the watcher unsubscribed and
+    before the sink is closed. It must be quick and idempotent; what it raises is reported to the status output and
+    does not keep the other writers or the sink from being closed. A writer that starts processes or threads should
+    start them on its first `snapshot()`, not in its constructor, because nothing closes a writer whose watcher never
+    ran.
+    """
 
     def snapshot(self, data: Any) -> None: ...
 
@@ -625,14 +635,14 @@ class Watcher:
         previous_handlers = self._install_signal_handlers()
         s = self.settings
         deadline = self.clock() + s.timeout if s.timeout is not None else None
-        for track in self._tracks:
-            stored = track.changelog.load_baseline()
-            track.snapshot_hash = stored.snapshot_hash if stored else None
-            # Continue the changelog's numbering, so events.jsonl stays strictly increasing across watcher runs too.
-            track.seq = track.changelog.last_seq()
-        idle = IdleTimer(s.idle_after, s.threshold_kinds, self.clock())
         failed = False
         try:
+            for track in self._tracks:
+                stored = track.changelog.load_baseline()
+                track.snapshot_hash = stored.snapshot_hash if stored else None
+                # Continue the changelog's numbering, so events.jsonl stays strictly increasing across watcher runs.
+                track.seq = track.changelog.last_seq()
+            idle = IdleTimer(s.idle_after, s.threshold_kinds, self.clock())
             for track in self._tracks:
                 self._subscribe(track, resubscribe=False)
             while True:
@@ -712,14 +722,41 @@ class Watcher:
                     with contextlib.suppress(BackendError, DaemonUnavailable, OSError, TimeoutError):
                         self.backend.unsubscribe(self.client_id, track.subscription)
             try:
-                if self._stuck:
-                    self._abandon_stdout()
-                else:
-                    self.sink.close()
+                try:
+                    self._close_writers()
+                finally:
+                    if self._stuck:
+                        self._abandon_stdout()
+                    else:
+                        self.sink.close()
             finally:
                 for sig, previous in previous_handlers.items():
                     # `None` means a handler not installed from Python; the default is the closest one to put back.
                     signal.signal(sig, previous if previous is not None else signal.SIG_DFL)
+
+    def _close_writers(self) -> None:
+        """Call `close()` of every writer that has one, each writer once, and report what one raises without
+        skipping the others. A `BaseException` (other than an `Exception`) is raised again once every writer had its
+        turn, so that a `SystemExit` or `KeyboardInterrupt` still ends the process."""
+        pending: BaseException | None = None
+        closed: set[int] = set()
+        for track in self._tracks:
+            writer = track.writer
+            if writer is None or id(writer) in closed:
+                continue
+            closed.add(id(writer))
+            close = getattr(writer, "close", None)
+            if not callable(close):
+                continue
+            try:
+                close()
+            except BaseException as exc:
+                if not isinstance(exc, Exception) and pending is None:
+                    pending = exc
+                with contextlib.suppress(OSError):
+                    self.status.line(f"closing the writer of {track.target.key} failed: {exc!r}")
+        if pending is not None:
+            raise pending
 
     def _wait(self, response: Mapping[str, Any], deadline: float | None, idle: IdleTimer) -> float:
         now = self.clock()
