@@ -218,43 +218,46 @@ class Engine:
             account.params = params
         now = self.lease_clock()
         res = self._acquire(account_name, target)
-        previous = self._decode(res, baseline) if baseline is not None else None
-        own_baseline = None
-        seeded = False
-        if previous is not None and not res.polled:
-            if res.snapshot is None:
-                self._set_snapshot(res, previous)
-                seeded = True
-            elif stable_hash(self.source.encode(previous)) != res.snapshot_hash:
-                # Another resubscriber seeded the resource with another baseline: this one gets its own diff.
-                own_baseline = previous
-        sub = Subscription(uuid.uuid4().hex, client_id, res.rid, events | frozenset(LIFECYCLE_KINDS), now, checked)
-        sub.own_baseline = own_baseline
-        self.subscriptions[sub.id] = sub
-        res.subscriptions.add(sub.id)
-        self._idle_since = None
-        cursor = res.seq
-        if res.polled:
-            sub.private.append(self._started_event(res))
-            sub.started = True
-            if previous is not None:
-                sub.private.extend(self._gap_events(res, previous, sub.events))
-        if res.end_event is not None:
-            sub.private.append(res.end_event)
+        sub: Subscription | None = None
         wants = (res.events, res.options)
         try:
+            previous = self._decode(res, baseline) if baseline is not None else None
+            own_baseline = None
+            seeded = False
+            if previous is not None and not res.polled:
+                if res.snapshot is None:
+                    self._set_snapshot(res, previous)
+                    seeded = True
+                elif stable_hash(self.source.encode(previous)) != res.snapshot_hash:
+                    # Another resubscriber seeded the resource with another baseline: this one gets its own diff.
+                    own_baseline = previous
+            sub = Subscription(uuid.uuid4().hex, client_id, res.rid, events | frozenset(LIFECYCLE_KINDS), now, checked)
+            sub.own_baseline = own_baseline
+            self.subscriptions[sub.id] = sub
+            res.subscriptions.add(sub.id)
+            self._idle_since = None
+            cursor = res.seq
+            if res.polled:
+                sub.private.append(self._started_event(res))
+                sub.started = True
+                if previous is not None:
+                    sub.private.extend(self._gap_events(res, previous, sub.events))
+            if res.end_event is not None:
+                sub.private.append(res.end_event)
             self._recompute_wants(res)
             if seeded:
                 # The children start from the seeded snapshot too, so their gap is reported as well. This runs once
                 # the subscription counts, so the children know which kinds it wants from them.
                 self._reconcile_children(res)
         except Exception:
-            # The source's children() failed: take the subscription back, so no orphan keeps the resource alive.
-            self.subscriptions.pop(sub.id, None)
-            res.subscriptions.discard(sub.id)
+            # The source's encode(), summary() or children() failed: take the subscription back and let the resource
+            # go, so it is neither polled for nobody nor kept alive by an orphan.
+            if sub is not None:
+                self.subscriptions.pop(sub.id, None)
+                res.subscriptions.discard(sub.id)
+                if not self.subscriptions:
+                    self._idle_since = self.clock()
             res.events, res.options = wants
-            if not self.subscriptions:
-                self._idle_since = self.clock()
             self._release(res)
             raise
         log.info("subscribe %s account=%r client=%s sub=%s", target.key, account_name, client_id[:8], sub.id[:8])
@@ -544,9 +547,10 @@ class Engine:
         self._set_snapshot(res, snapshot)
 
     def _set_snapshot(self, res: Resource, snapshot: Any) -> None:
-        res.snapshot = snapshot
-        res.snapshot_json = self.source.encode(snapshot)
-        res.snapshot_hash = stable_hash(res.snapshot_json)
+        # Encode first, so an encode() that raises leaves the resource as it was.
+        snapshot_json = self.source.encode(snapshot)
+        snapshot_hash = stable_hash(snapshot_json)
+        res.snapshot, res.snapshot_json, res.snapshot_hash = snapshot, snapshot_json, snapshot_hash
 
     # ----------------------------------------------------------------------------------------------------------
     # Events

@@ -1,4 +1,5 @@
-"""The engine tells the source when it lets a target go (`Source.release`) and when it stops (`Source.aclose`)."""
+"""The engine tells the source when it lets a target go (`Source.release`) and when it stops (`Source.aclose`),
+also when a subscribe fails after the engine acquired its resource."""
 
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import pytest
 from cli_watch_kit.app import WatchApp
 from cli_watch_kit.client import InProcessBackend
 from cli_watch_kit.daemon.engine import Engine
+from cli_watch_kit.events import LIFECYCLE_KINDS
 from cli_watch_kit.source import PollContext, PollItem, PollOutcome, Target
 from conftest import Clock
 from fakeapp.source import FakeSource, Snapshot, World
@@ -231,3 +233,64 @@ def test_the_in_process_backend_releases_on_unsubscribe_and_closes_the_source_on
     finally:
         backend.close()
     assert source.closed == 1
+
+
+class BrokenSnapshotSource(FakeSource):
+    """A source whose encode() or summary() can be made to raise."""
+
+    def __init__(self, world: World) -> None:
+        super().__init__(world)
+        self.broken: str | None = None
+
+    def encode(self, snapshot: Snapshot) -> Any:
+        if self.broken == "encode":
+            raise RuntimeError("a bug in encode()")
+        return super().encode(snapshot)
+
+    def summary(self, target: Target, snapshot: Snapshot | None) -> dict[str, Any]:
+        if self.broken == "summary":
+            raise RuntimeError("a bug in summary()")
+        return super().summary(target, snapshot)
+
+
+def test_a_subscribe_whose_encode_fails_releases_the_new_resource_and_polls_nothing(clock: Clock) -> None:
+    source = BrokenSnapshotSource(World(items={"a": {"status": "open"}}))
+    source.broken = "encode"
+    engine = Engine(source, clock=clock)
+
+    async def scenario() -> None:
+        idle_since = engine.idle_for(clock())
+        with pytest.raises(RuntimeError, match="a bug in encode"):
+            await engine.subscribe("client-a", ITEM, ALL_ITEM, baseline={"status": "open", "notes": 0})
+        assert released_keys(source) == [ITEM.key]
+        assert not engine.resources and not engine.subscriptions
+        assert engine.idle_for(clock()) == idle_since
+        clock.advance(100)
+        await engine.poll_due_once()
+        assert source.calls == []
+
+    run(scenario())
+
+
+def test_a_subscribe_whose_summary_fails_is_taken_back_and_the_resource_stays_with_its_holder(clock: Clock) -> None:
+    source = BrokenSnapshotSource(World(items={"a": {"status": "open"}}))
+    engine = Engine(source, clock=clock)
+
+    async def scenario() -> None:
+        first = await engine.subscribe("client-a", ITEM, frozenset({"status_changed"}))
+        await engine.poll_due_once()
+        source.broken = "summary"
+        with pytest.raises(RuntimeError, match="a bug in summary"):
+            await engine.subscribe("client-b", ITEM, ALL_ITEM)
+        res = engine.resources[ITEM.key]
+        assert res.subscriptions == {first["subscription_id"]}
+        assert res.events == frozenset({"status_changed", *LIFECYCLE_KINDS})
+        assert source.released == []
+        engine.unsubscribe("client-a", first["subscription_id"])
+        assert released_keys(source) == [ITEM.key]
+        calls = len(source.calls)
+        clock.advance(100)
+        await engine.poll_due_once()
+        assert len(source.calls) == calls
+
+    run(scenario())
