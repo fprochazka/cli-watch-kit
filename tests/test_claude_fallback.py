@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import tomllib
 import types
 from pathlib import Path
 from typing import Any
@@ -58,7 +59,7 @@ def test_an_old_cc_blackbox_falls_back_to_stdout_and_names_the_version_needed(
     monkeypatch.setitem(sys.modules, "cc_blackbox", types.ModuleType("cc_blackbox"))
     monkeypatch.setenv("CLAUDECODE", "1")
     problem = claude.claude_code_problem()
-    assert problem is not None and "does not fit" in problem and "cc-blackbox>=0.11,<0.13" in problem
+    assert problem is not None and "does not fit" in problem and "cc-blackbox>=0.14.1,<0.15" in problem
     assert claude.find_session() is None
     common: dict[str, Any] = {
         "session": None,
@@ -70,3 +71,8 @@ def test_an_old_cc_blackbox_falls_back_to_stdout_and_names_the_version_needed(
     }
     chosen = open_stream(APP, "auto", **common)
     assert isinstance(chosen.sink, StdoutSink) and chosen.fallback == problem
+
+
+def test_the_missing_extra_hint_names_the_range_the_extra_pins() -> None:
+    pyproject = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["optional-dependencies"][claude.EXTRA] == [claude.REQUIRED]
