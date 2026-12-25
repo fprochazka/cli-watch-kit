@@ -185,16 +185,9 @@ To develop a CLI against a local checkout, add it as an editable path dependency
 cli-watch-kit = { path = "../cli-watch-kit", editable = true }
 ```
 
-### Commit hooks
+### Private identifiers in commits
 
-Fixtures and captured output can carry private identifiers such as workspace, account or issue names, API keys or paths. `scripts/hooks` holds a pre-commit and a commit-msg hook that refuse a commit when a staged line or the commit message matches a private identifier. The identifiers live in a file outside the repository, because listing them here would publish the very strings the hooks exist to keep out. Set it up once per clone:
-
-```bash
-git config core.hooksPath scripts/hooks
-git config hooks.forbiddenPatternsFile ~/.config/git/forbidden-patterns.txt  # any path outside the repo
-```
-
-The file holds one extended regex per line, matched case-insensitively; blank lines and `#` comments are ignored. Until `hooks.forbiddenPatternsFile` points at a file with at least one pattern, both hooks refuse every commit and print how to fix it.
+Fixtures and captured output can carry private identifiers such as workspace, account or issue names, API keys or paths. [forbidden-patterns-git-hook](https://github.com/fprochazka/forbidden-patterns-git-hook) can refuse commits that contain them.
 
 ## Releasing
 
