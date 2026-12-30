@@ -13,6 +13,47 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from cc_blackbox import ActiveSession
+
+SCRATCHPAD_NAME = "scratchpad"
+"""The last part of the path of a Claude Code session's scratchpad, in every layout seen so far."""
+
+
+class ScratchpadMissing(FileNotFoundError):
+    """A dir was to be created below a scratchpad that does not exist."""
+
+    def __init__(self, scratchpad: Path) -> None:
+        super().__init__(
+            f"{scratchpad} does not exist, and only Claude Code may create a scratchpad; if this dir is your own,"
+            " create it first"
+        )
+        self.scratchpad = scratchpad
+
+
+def make_dirs(path: Path) -> None:
+    """Create `path` and its missing parents, but never a dir named `scratchpad`: raise :class:`ScratchpadMissing`.
+
+    Claude Code picks a session's scratchpad among several places by which one exists, so one that a tool creates (or
+    creates again after it was deleted) can move the session there at its next resume, away from its files. The rule
+    goes by the name alone, because the paths above it are not documented and have changed before.
+    """
+    if path.name == SCRATCHPAD_NAME and not path.is_dir():
+        raise ScratchpadMissing(path)
+    try:
+        path.mkdir(exist_ok=True)
+    except FileNotFoundError:
+        if path.parent == path:
+            raise
+        make_dirs(path.parent)
+        path.mkdir(exist_ok=True)
+
+
+def scratchpad_missing(path: Path) -> bool:
+    """Whether `path` is below a scratchpad that does not exist, so that :func:`make_dirs` would refuse to create it."""
+    return any(p.name == SCRATCHPAD_NAME and not p.is_dir() for p in (path, *path.parents))
 
 
 def sanitize_part(value: str) -> str:
@@ -29,7 +70,7 @@ def ensure_private_dir(path: Path) -> Path:
     such a dir is refused, because the daemon's socket and log, and the watchers' files, would then be theirs to read
     or replace.
     """
-    path.mkdir(parents=True, exist_ok=True)
+    make_dirs(path)
     if os.name != "nt":
         # Ours, then made private: the mode a fresh dir gets from the umask is no reason to refuse it.
         check_owned(path, directory=True, modes=False)
@@ -85,6 +126,8 @@ class AppPaths:
         `override` wins, then `<PREFIX>BASE_DIR`. Under a Claude Code session with a scratchpad it is
         `<scratchpad>/<files_dir_name>`, which Claude Code removes after a while. Otherwise
         `<temp dir>/<files_dir_name>-<uid>`, private to the user, which the OS cleans.
+
+        Prefer :meth:`session_base_dir` when there is a session: `scratchpad` must be one that exists.
         """
         if override is not None:
             return override
@@ -93,7 +136,24 @@ class AppPaths:
             return Path(env)
         if scratchpad is not None:
             return scratchpad / self.files_name
-        return ensure_private_dir(Path(tempfile.gettempdir()) / f"{self.files_name}-{uid_suffix()}")
+        return self.temp_base_dir()
+
+    def session_base_dir(self, session: ActiveSession | None, override: Path | None = None) -> Path:
+        """:meth:`base_dir` for a watcher that runs under `session`, or under none.
+
+        The dir is `<scratchpad>/<files_dir_name>` in the scratchpad the session uses. A session without a scratchpad
+        gets a dir of its own below the one in the temp dir, so that watchers of two sessions never meet in it.
+        """
+        if session is None or override is not None or os.environ.get(self.base_dir_env):
+            return self.base_dir(override)
+        return session.tool_dir(self.files_name) or self.temp_base_dir(session)
+
+    def temp_base_dir(self, session: ActiveSession | None = None) -> Path:
+        """`<temp dir>/<files_dir_name>-<uid>`, private to the user, or the dir of `session` in it."""
+        root = ensure_private_dir(Path(tempfile.gettempdir()) / f"{self.files_name}-{uid_suffix()}")
+        if session is None:
+            return root
+        return root / sanitize_part(session.session_id or f"pid-{session.pid}")
 
     def state_dir(self) -> Path:
         """The per-user dir holding the daemon's lock, socket (or port file) and log."""

@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from cli_watch_kit.app import WatchApp
 
 EXTRA = "claude-code"
-REQUIRED = "cc-blackbox>=0.14.1,<0.15"
+REQUIRED = "cc-blackbox>=0.18.0,<1"
 INSTALL_HINT = "install the claude-code extra of cli-watch-kit (cc-blackbox) to message the session"
 STREAM_MODES: tuple[str, ...] = ("auto", "stdout", "claude-message")
 MESSAGE_PRIORITIES: tuple[str, ...] = ("now", "next", "later")
@@ -53,6 +53,7 @@ def claude_code_problem() -> str | None:
         return INSTALL_HINT
     try:
         from cc_blackbox import (  # noqa: F401
+            ActiveSession,
             EventEnvelope,
             EventStreamMode,
             MessageEventSink,
@@ -60,7 +61,11 @@ def claude_code_problem() -> str | None:
             choose_event_stream,
             current_session_or_none,
         )
+
+        fits = hasattr(ActiveSession, "tool_dir")
     except ImportError:
+        fits = False
+    if not fits:
         try:
             found = metadata.version("cc-blackbox")
         except metadata.PackageNotFoundError:

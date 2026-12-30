@@ -4,6 +4,9 @@ on:
   push:
     branches: [master]
   pull_request:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
 
 jobs:
   lint:
@@ -47,6 +50,30 @@ jobs:
 
       - name: Run tests
         run: uv run pytest
+
+  test-newest-cc-blackbox:
+    name: Test with the newest cc-blackbox
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      # The claude-code extra accepts every later 0.x release, and any of them may break an API. An installed CLI gets
+      # the newest one, not the locked one, so this job also runs every day.
+      - name: Install dependencies with the newest cc-blackbox
+        run: |
+          uv sync --locked --dev
+          uv pip install --refresh-package cc-blackbox --upgrade-package cc-blackbox 'cc-blackbox<1'
+          uv pip show cc-blackbox
+
+      - name: Mypy
+        run: uv run --no-sync mypy --strict src tests
+
+      - name: Run tests
+        run: uv run --no-sync pytest
 
   test-without-claude-code:
     name: Test without the claude-code extra

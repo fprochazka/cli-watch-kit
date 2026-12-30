@@ -4,6 +4,9 @@ Each write goes to a temp file with a unique name in the target's dir, then repl
 A reader therefore sees the old file or the new one, never a half-written one. The unique name matters: with a fixed
 `<name>.tmp`, two processes writing the same file write into one temp file, and one of them then fails to rename it,
 or renames the other's half-written bytes into place.
+
+The missing dirs above the target are created, except a Claude Code scratchpad: see
+:func:`cli_watch_kit.paths.make_dirs`.
 """
 
 from __future__ import annotations
@@ -15,9 +18,11 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from cli_watch_kit.paths import make_dirs
+
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(path.parent)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as fh:
