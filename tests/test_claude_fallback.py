@@ -59,7 +59,7 @@ def test_an_old_cc_blackbox_falls_back_to_stdout_and_names_the_version_needed(
     monkeypatch.setitem(sys.modules, "cc_blackbox", types.ModuleType("cc_blackbox"))
     monkeypatch.setenv("CLAUDECODE", "1")
     problem = claude.claude_code_problem()
-    assert problem is not None and "does not fit" in problem and "cc-blackbox>=0.14.1,<0.15" in problem
+    assert problem is not None and "does not fit" in problem and "cc-blackbox>=0.18.0,<1" in problem
     assert claude.find_session() is None
     common: dict[str, Any] = {
         "session": None,
@@ -71,6 +71,17 @@ def test_an_old_cc_blackbox_falls_back_to_stdout_and_names_the_version_needed(
     }
     chosen = open_stream(APP, "auto", **common)
     assert isinstance(chosen.sink, StdoutSink) and chosen.fallback == problem
+
+
+def test_a_cc_blackbox_without_tool_dir_does_not_fit(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("cc_blackbox")
+    from cc_blackbox import ActiveSession
+
+    assert claude.claude_code_problem() is None
+    # As in 0.17, whose scratchpad_dir names a dir that must not be created.
+    monkeypatch.delattr(ActiveSession, "tool_dir")
+    problem = claude.claude_code_problem()
+    assert problem is not None and "does not fit" in problem
 
 
 def test_the_missing_extra_hint_names_the_range_the_extra_pins() -> None:

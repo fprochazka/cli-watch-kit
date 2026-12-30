@@ -20,6 +20,7 @@ from __future__ import annotations
 import functools
 import json
 import sys
+import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -36,7 +37,7 @@ from cli_watch_kit.daemon.transport import DaemonFiles, DaemonTimeout, DaemonUna
 from cli_watch_kit.durations import format_duration, parse_duration
 from cli_watch_kit.events import LIFECYCLE_KINDS, FilterError
 from cli_watch_kit.locks import FileLock, LockTimeout
-from cli_watch_kit.paths import sanitize_part
+from cli_watch_kit.paths import ScratchpadMissing, make_dirs, sanitize_part
 from cli_watch_kit.sinks import Sink, StatusOutput
 from cli_watch_kit.source import Target
 from cli_watch_kit.timers import ClientTimer
@@ -103,7 +104,8 @@ _OPTIONS: list[Callable[[Any], Any]] = [
         "--base-dir",
         type=click.Path(file_okay=False, path_type=Path),
         help="Where the resource dirs go (events.jsonl, baseline.json). Default: <session scratchpad>/<app> under "
-        "Claude Code, else <temp dir>/<app>-<uid>.",
+        "Claude Code, <temp dir>/<app>-<uid>/<session id> when the session has no scratchpad, else "
+        "<temp dir>/<app>-<uid>.",
     ),
     click.option(
         "--no-daemon", is_flag=True, help="Poll inside this process with a private budget, without the daemon."
@@ -183,6 +185,9 @@ def run_watch(
     - `writer` makes the app's writer of a resource dir from a :class:`WriterContext`, once per target.
     - Only one watcher at a time writes a resource dir. A second watcher of the same target into the same base dir
       exits with 1 and says so; give it its own `--base-dir` to run both.
+    - The files go to the scratchpad of the Claude Code session, which is never created here. When it is deleted
+      while the watch runs, the watch goes on in a new dir in the temp dir and says so in a `watch_degraded` event with
+      the reason `dir_gone`; `writer` is then called again, for the new dir.
     - `sender_name` is what Claude Code shows as the sender, `restart` the command line that watches the same targets
       again (both default to `<command> <kind> <id> [<id> ...]`), `header` extra header lines.
     """
@@ -216,8 +221,7 @@ def run_watch(
         idle_after = _duration("--idle-after", options.idle_after)
         # The files go to the session's scratchpad whatever the stream, so the agent finds them next to its others.
         session = find_session()
-        scratchpad = getattr(session, "scratchpad_dir", None) if session is not None else None
-        base = app.paths.base_dir(options.base_dir, scratchpad)
+        base = app.paths.session_base_dir(session, options.base_dir)
         changelogs = [Changelog(resource_dir(base, t), t.key, readme) for t in targets]
         command_line = f"{app.command} {first.kind} {' '.join(t.id for t in targets)}"
         stream = open_stream(
@@ -240,10 +244,13 @@ def run_watch(
     dir_locks: list[FileLock] = []
     try:
         for t, changelog in zip(targets, changelogs, strict=True):
-            changelog.dir.mkdir(parents=True, exist_ok=True)
             dir_lock = FileLock(changelog.dir / DIR_LOCK)
             try:
+                make_dirs(changelog.dir)
                 dir_lock.acquire(DIR_LOCK_WAIT)
+            except ScratchpadMissing as exc:
+                status.line(f"error: {exc}")
+                return 1
             except LockTimeout:
                 status.line(
                     f"error: another watcher already watches {t.key} into {changelog.dir}; stop that one first, or"
@@ -286,8 +293,19 @@ def run_watch(
             subscribed=catalog.daemon_kinds(selected) | catalog.daemon_kinds(extra),
         )
 
-        def writer_of(t: Target, changelog: Changelog) -> Writer | None:
+        def writer_of(t: Target, changelog: Changelog, base: Path = base) -> Writer | None:
             return writer(WriterContext(base, changelog.dir, t, backend, status)) if writer is not None else None
+
+        new_bases: list[Path] = []
+
+        def move(t: Target) -> tuple[Changelog, Writer | None]:
+            # A dir no other watcher has: it needs no lock, and no older events.jsonl in it has numbers of its own.
+            if not new_bases:
+                parent = app.paths.temp_base_dir(session)
+                make_dirs(parent)
+                new_bases.append(Path(tempfile.mkdtemp(prefix="moved-", dir=parent)))
+            changelog = Changelog(resource_dir(new_bases[0], t), t.key, readme)
+            return changelog, writer_of(t, changelog, new_bases[0])
 
         watcher = Watcher(
             settings,
@@ -301,6 +319,7 @@ def run_watch(
                 WatchedTarget(t, c, writer_of(t, c), timers_of(t))
                 for t, c in zip(targets[1:], changelogs[1:], strict=True)
             ],
+            move=move,
         )
         try:
             return watcher.run()

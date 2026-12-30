@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import FrameType
@@ -43,7 +43,8 @@ from cli_watch_kit.daemon.transport import (
     request,
 )
 from cli_watch_kit.durations import format_duration
-from cli_watch_kit.events import WATCH_ENDED, WATCH_STARTED, Event, utc_now_iso
+from cli_watch_kit.events import WATCH_DEGRADED, WATCH_ENDED, WATCH_STARTED, Event, utc_now_iso
+from cli_watch_kit.paths import ScratchpadMissing, scratchpad_missing
 from cli_watch_kit.sinks import Sink, StatusOutput
 from cli_watch_kit.source import NotFound, Params, Target
 from cli_watch_kit.timers import ClientTimer, IdleTimer
@@ -346,7 +347,11 @@ class Writer(Protocol):
 @dataclass(frozen=True)
 class WriterContext:
     """What an app's writer is made from: the base dir and the resource dir of the watch, its target, the backend
-    (for the source's extra ops, such as fetching a log the daemon caches) and the status output."""
+    (for the source's extra ops, such as fetching a log the daemon caches) and the status output.
+
+    The dirs hold for the life of the writer. When the session's scratchpad is deleted during the watch, the writer is
+    closed and a new one is made for the new dirs. A writer that creates dirs itself uses
+    :func:`cli_watch_kit.paths.make_dirs`, which never creates a scratchpad, instead of `mkdir(parents=True)`."""
 
     base_dir: Path
     resource_dir: Path
@@ -411,6 +416,8 @@ class _Track:
     snapshot_hash: str | None = None
     resubscribed: bool = False
     ended: bool = False
+    moved: dict[str, Any] | None = None
+    """The data of the `watch_degraded` that tells the new dir, until it is reported."""
 
 
 class Watcher:
@@ -425,6 +432,9 @@ class Watcher:
 
     It does not lock its resource dirs. `run_watch` does, so that a second watcher of the same resource is refused;
     a CLI that builds Watcher objects itself must make sure no two of them share a changelog.
+
+    `move` gives a target a new changelog and writer when the scratchpad its dir is in was deleted, because the
+    scratchpad must not be created again. Without it the watch then ends with an error.
     """
 
     def __init__(
@@ -440,6 +450,7 @@ class Watcher:
         clock: Callable[[], float] = time.monotonic,
         retry_delays: tuple[float, float] = (1.0, 60.0),
         more: Sequence[WatchedTarget] = (),
+        move: Callable[[Target], tuple[Changelog, Writer | None]] | None = None,
     ) -> None:
         self.settings = settings
         self.backend = backend
@@ -457,6 +468,8 @@ class Watcher:
         self._stuck = False
         self._wakeup = _Wakeup()
         self._acks: dict[str, int] = {}
+        self._make_place = move
+        self._closed_writers: list[Writer] = []
         self._tracks = [_Track(settings.target, changelog, writer, self.timers)]
         self._tracks += [_Track(m.target, m.changelog, m.writer, list(m.timers)) for m in more]
         keys = [t.target.key for t in self._tracks]
@@ -548,8 +561,42 @@ class Watcher:
     def _deliver(self, track: _Track, events: list[Event]) -> None:
         if not events:
             return
-        track.changelog.append(events)
+        self._write(lambda: track.changelog.append(events))
         self._to_sink(lambda: self.sink.emit(events))
+
+    def _write[T](self, write: Callable[[], T]) -> T:
+        """Run a write below a target's dir, and once more when the dir was deleted under it."""
+        try:
+            return write()
+        except FileNotFoundError:
+            self._move_from_deleted_scratchpad()
+            return write()
+
+    def _move_from_deleted_scratchpad(self) -> None:
+        """Give every target whose dir was in a scratchpad that is gone a new dir, writer and baseline file."""
+        if self._make_place is None:
+            return
+        gone = [t for t in self._tracks if not t.ended and scratchpad_missing(t.changelog.dir)]
+        if not gone:
+            return
+        self._close_writers(gone)
+        for track in gone:
+            old, stored = track.changelog, track.changelog.load_baseline()
+            track.changelog, track.writer = self._make_place(track.target)
+            new = track.changelog
+            message = f"{old.dir} was deleted with the session's scratchpad; the watch goes on in {new.dir}"
+            track.moved = {
+                "reason": "dir_gone",
+                "message": message,
+                "dir": str(new.dir),
+                "changelog": str(new.events_path),
+            }
+            self.status.line(f"{self._label(track)}{message}")
+            if stored is not None:
+                new.save_baseline(stored.snapshot_hash, stored.snapshot)
+                if track.writer is not None:
+                    track.writer.snapshot(stored.snapshot)
+        self.changelog, self.writer = self._tracks[0].changelog, self._tracks[0].writer
 
     def _to_sink(self, write: Callable[[], None]) -> None:
         """Run a write to the sink (an emit, a tick that sends a buffered batch) that a stop signal may break when it
@@ -580,8 +627,8 @@ class Watcher:
         """End every target still watched with `watch_ended` for `reason`."""
         for track in self._tracks:
             if not track.ended:
-                track.ended = True
                 self._deliver(track, [self._end_event(track, reason, **data)])
+                track.ended = True
         self.status.line(f"ended: {reason}")
 
     def _exit_code(self, failed: bool) -> int:
@@ -592,12 +639,14 @@ class Watcher:
         s = self.settings
         sid = track.subscription
         previous_hash = track.snapshot_hash
+        # Before the app's writer runs, which may create the missing dirs above its files itself.
+        self._move_from_deleted_scratchpad()
         snapshot = (response.get("snapshots") or {}).get(sid)
         if snapshot:
             track.snapshot_hash = str(snapshot["hash"])
-            track.changelog.save_baseline(track.snapshot_hash, snapshot.get("data"))
-            if track.writer is not None:
-                track.writer.snapshot(snapshot.get("data"))
+            new_hash, data = track.snapshot_hash, snapshot.get("data")
+            self._write(lambda: track.changelog.save_baseline(new_hash, data))
+            self._write(lambda: track.writer.snapshot(data) if track.writer is not None else None)
             for timer in track.timers:
                 timer.snapshot(snapshot.get("data"), self.clock())
         raw = [Event.from_json(e) for e in (response.get("events") or {}).get(sid) or []]
@@ -611,13 +660,16 @@ class Watcher:
                 e for e in events if not (e.kind == WATCH_STARTED and e.data.get("snapshot_hash") == previous_hash)
             ]
             track.resubscribed = False
-        if track.writer is not None:
-            events = track.writer.attach(events)
+        received = events
+        events = self._write(lambda: track.writer.attach(received) if track.writer is not None else received)
         now = self.clock()
         for timer in track.timers:
             timer.reported(events, now)
             events += [Event(kind, track.target.key, 0, utc_now_iso(), dict(data)) for kind, data in timer.due(now)]
         idle.reported(events, now)
+        if track.moved is not None:
+            events = [Event(WATCH_DEGRADED, track.target.key, 0, utc_now_iso(), track.moved), *events]
+            track.moved = None
         numbered = []
         for event in events:
             track.seq += 1
@@ -708,6 +760,9 @@ class Watcher:
                     self._finish("idle", idle_after=format_duration(s.idle_after or 0.0))
                     return self._exit_code(failed)
                 self._wakeup.wait(self._wait(response, deadline, idle))
+        except ScratchpadMissing as exc:
+            self.status.line(f"error: {exc}")
+            return EXIT_ERROR
         except (BackendError, DaemonMismatch, DaemonUnavailable, TimeoutError) as exc:
             if self._stop_reason is not None:
                 # Stopped while a request was in flight, and the daemon is gone: end like any other stop.
@@ -723,7 +778,7 @@ class Watcher:
                         self.backend.unsubscribe(self.client_id, track.subscription)
             try:
                 try:
-                    self._close_writers()
+                    self._close_writers(self._tracks)
                 finally:
                     if self._stuck:
                         self._abandon_stdout()
@@ -734,17 +789,16 @@ class Watcher:
                     # `None` means a handler not installed from Python; the default is the closest one to put back.
                     signal.signal(sig, previous if previous is not None else signal.SIG_DFL)
 
-    def _close_writers(self) -> None:
-        """Call `close()` of every writer that has one, each writer once, and report what one raises without
-        skipping the others. A `BaseException` (other than an `Exception`) is raised again once every writer had its
-        turn, so that a `SystemExit` or `KeyboardInterrupt` still ends the process."""
+    def _close_writers(self, tracks: Iterable[_Track]) -> None:
+        """Call `close()` of every writer of `tracks` that has one, each writer once in the watch, and report
+        what one raises without skipping the others. A `BaseException` (other than an `Exception`) is raised again once
+        every writer had its turn, so that a `SystemExit` or `KeyboardInterrupt` still ends the process."""
         pending: BaseException | None = None
-        closed: set[int] = set()
-        for track in self._tracks:
+        for track in tracks:
             writer = track.writer
-            if writer is None or id(writer) in closed:
+            if writer is None or any(writer is closed for closed in self._closed_writers):
                 continue
-            closed.add(id(writer))
+            self._closed_writers.append(writer)
             close = getattr(writer, "close", None)
             if not callable(close):
                 continue

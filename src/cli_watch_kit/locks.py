@@ -12,6 +12,8 @@ import time
 from pathlib import Path
 from types import TracebackType
 
+from cli_watch_kit.paths import make_dirs
+
 
 class LockTimeout(TimeoutError):
     pass
@@ -47,7 +49,7 @@ class FileLock:
     def try_acquire(self) -> bool:
         if self._fd is not None:
             return True
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        make_dirs(self.path.parent)
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
         if self._try_lock(fd):
             self._fd = fd

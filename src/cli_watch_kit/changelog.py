@@ -17,6 +17,7 @@ from typing import Any
 
 from cli_watch_kit.atomic import atomic_write_json, atomic_write_text
 from cli_watch_kit.events import Event, utc_now_iso
+from cli_watch_kit.paths import make_dirs
 
 
 @dataclass(frozen=True)
@@ -34,9 +35,11 @@ class Changelog:
         self.readme = readme
         self.events_path = directory / "events.jsonl"
         self.baseline_path = directory / "baseline.json"
+        self._baseline: StoredState | None = None
+        """The baseline last read or written, for when its file is gone."""
 
     def _ensure_dir(self) -> None:
-        self.dir.mkdir(parents=True, exist_ok=True)
+        make_dirs(self.dir)
         if self.readme is not None:
             readme = self.dir / "README.txt"
             if not readme.exists():
@@ -70,13 +73,17 @@ class Changelog:
     def load_baseline(self) -> StoredState | None:
         try:
             raw = json.loads(self.baseline_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except OSError:
+            return self._baseline
+        except ValueError:
             return None
         if not isinstance(raw, dict) or raw.get("resource") != self.resource:
             return None
-        return StoredState(raw.get("snapshot_hash"), raw.get("snapshot"))
+        self._baseline = StoredState(raw.get("snapshot_hash"), raw.get("snapshot"))
+        return self._baseline
 
-    def save_baseline(self, snapshot_hash: str, snapshot: Any) -> None:
+    def save_baseline(self, snapshot_hash: str | None, snapshot: Any) -> None:
+        self._baseline = StoredState(snapshot_hash, snapshot)
         self._ensure_dir()
         payload = {
             "resource": self.resource,
